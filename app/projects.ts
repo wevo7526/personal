@@ -8,7 +8,7 @@ export type Project = {
   features: { title: string; description: string }[];
   stack: string[];
 } & (
-  | { status: "Not live"; url?: never }
+  | { status: "Not live" | "Under Development"; url?: never }
   | { status: "Live" | "Open source"; url: string }
 );
 
@@ -57,8 +57,7 @@ export const projects: Project[] = [
   {
     id: "pergeai",
     name: "PergeAI",
-    status: "Live",
-    url: "https://www.pergeai.com/",
+    status: "Under Development",
     alt: "Perge’s landing page with a sunrise over orange mountain ranges",
     summary: "Six AI specialists help teams map a workflow, decide where automation would help, and measure the results of a pilot.",
     question: "Would AI actually speed up this workflow?",
