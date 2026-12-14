@@ -1,110 +1,271 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { prefersReducedMotion } from "./motion";
+import {
+  markers,
+  peaks,
+  restingView,
+  spectrum,
+  spectrumAxis,
+  surfacePoint,
+  terrainColumns,
+  terrainHeight as height,
+  terrainPolylines,
+  terrainRows,
+  terrainWidth as width,
+  type View,
+} from "./terrain-model";
 
-const width = 720;
-const height = 360;
+const columns = terrainColumns * 2 + 1;
+const rows = terrainRows + 1;
+const introSeconds = 1.8;
+const float = (n: number) => (Number.isInteger(n) ? n.toFixed(1) : String(n));
+const rgb = (hex: string) => `vec3(${[1, 3, 5].map((i) => float(parseInt(hex.slice(i, i + 2), 16) / 255)).join(", ")})`;
 
-// Project a set of ridges onto a shallow plane, back to front.
-function elevation(x: number, z: number) {
-  const peak = (center: number, depth: number, spread: number, amplitude: number) =>
-    amplitude * Math.exp(-(((x - center) / spread) ** 2 + ((z - depth) / 0.24) ** 2));
+const vertexShader = `
+precision highp float;
+attribute vec3 a_point;
+uniform vec4 u_view;
+uniform float u_scale;
+uniform float u_mode;
+varying vec2 v_position;
+varying float v_alpha;
 
-  const ridge =
-    peak(215, 0.33, 96, 82) +
-    peak(388, 0.29, 90, 151) +
-    peak(503, 0.48, 128, 99) +
-    peak(342, 0.74, 124, 88) +
-    peak(150, 0.78, 102, 41);
-  const folds =
-    Math.sin(x * 0.038 + z * 12) * 8 +
-    Math.sin(x * 0.073 - z * 19) * 4 +
-    Math.cos(x * 0.15 + z * 21) * 2;
-  return ridge + folds * (ridge / 90 + 0.35);
+float elevation(float x, float z, float t) {
+  float ridge = 0.0;
+  ${peaks.map(([center, depth, spread, amplitude], i) => `{
+    float u = (x - ${float(center)}) / ${float(spread)};
+    float v = (z - ${float(depth)}) / 0.24;
+    ridge += ${float(amplitude)} * (1.0 + 0.06 * sin(t * 0.6 + ${float(i * 1.7)})) * exp(-(u * u + v * v));
+  }`).join("")}
+  float folds = sin(x * 0.038 + z * 12.0 + t * 0.8) * 8.0
+    + sin(x * 0.073 - z * 19.0 - t * 0.55) * 4.0
+    + cos(x * 0.15 + z * 21.0 + t * 1.1) * 2.0;
+  return ridge + folds * (ridge / 90.0 + 0.35);
 }
 
-function draw(canvas: HTMLCanvasElement) {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const scale = 2;
-  canvas.width = width * scale;
-  canvas.height = height * scale;
-  ctx.scale(scale, scale);
+void main() {
+  float z = a_point.y;
+  float x = 360.0 + a_point.x * (3.5 + 1.4 * z) - z * 65.0;
+  float h = elevation(x, z, u_view.x) * u_view.y;
+  vec2 p = vec2(x + u_view.z * (z - 0.45) * 46.0, 180.0 + z * (155.0 + u_view.w * 18.0) - h);
+  if (a_point.z < 0.5) p.y = ${float(height)};
+  float light = clamp(0.28 + h / 160.0, 0.12, 1.0);
+  v_position = p;
+  v_alpha = u_mode < 0.5 ? 0.33 * (1.0 - z * z) : u_mode < 1.5 ? 0.14 : light;
+  gl_PointSize = (0.65 + light * 0.95) * u_scale;
+  gl_Position = vec4(p.x / ${float(width)} * 2.0 - 1.0, 1.0 - p.y / ${float(height)} * 2.0, 0.0, 1.0);
+}`;
 
-  ctx.fillStyle = "#284454";
-  for (let x = 20; x < width; x += 20) {
-    for (let y = 20; y < height; y += 20) {
-      ctx.fillRect(x, y, 1, 1);
+const fragmentShader = `
+precision mediump float;
+uniform float u_mode;
+varying vec2 v_position;
+varying float v_alpha;
+
+vec3 spectrum(vec2 p) {
+  vec2 axis = vec2(${float(spectrumAxis.to[0] - spectrumAxis.from[0])}, ${float(spectrumAxis.to[1] - spectrumAxis.from[1])});
+  float t = clamp(dot(p - vec2(${spectrumAxis.from.map(float).join(", ")}), axis) / dot(axis, axis), 0.0, 1.0) * 3.0;
+  if (t < 1.0) return mix(${rgb(spectrum[0])}, ${rgb(spectrum[1])}, t);
+  if (t < 2.0) return mix(${rgb(spectrum[1])}, ${rgb(spectrum[2])}, t - 1.0);
+  return mix(${rgb(spectrum[2])}, ${rgb(spectrum[3])}, t - 2.0);
+}
+
+void main() {
+  vec3 color = u_mode > 0.5 && u_mode < 1.5 ? ${rgb("#060c14")} : spectrum(v_position);
+  gl_FragColor = vec4(color * v_alpha, v_alpha);
+}`;
+
+// Each row is drawn back to front as a line, a skirt down to the bottom edge that dims the rows
+// behind it, then its dots.
+function geometry() {
+  const surface = rows * columns;
+  const data = new Float32Array((surface + rows * columns * 2) * 3);
+  let i = 0;
+  for (let row = 0; row < rows; row++) {
+    for (let col = -terrainColumns; col <= terrainColumns; col++) data.set([col, row / terrainRows, 1], (i++) * 3);
+  }
+  for (let row = 0; row < rows; row++) {
+    for (let col = -terrainColumns; col <= terrainColumns; col++) {
+      data.set([col, row / terrainRows, 1], (i++) * 3);
+      data.set([col, row / terrainRows, 0], (i++) * 3);
     }
   }
+  return { data, surface };
+}
 
-  const spectrum = ctx.createLinearGradient(120, 260, 565, 100);
-  spectrum.addColorStop(0, "#648bff");
-  spectrum.addColorStop(0.4, "#51baff");
-  spectrum.addColorStop(0.7, "#5aeeed");
-  spectrum.addColorStop(1, "#6cf1ae");
+function compile(gl: WebGLRenderingContext, type: number, source: string) {
+  const shader = gl.createShader(type)!;
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  return shader;
+}
 
-  for (let row = 0; row <= 100; row++) {
-    const z = row / 100;
-    const points = [];
-    ctx.beginPath();
-    for (let col = -100; col <= 100; col++) {
-      const x = 360 + col * (3.5 + 1.4 * z) - z * 65;
-      const h = elevation(x, z);
-      const y = 180 + z * 155 - h;
-      points.push({ x, y, h });
-      ctx.lineTo(x, y);
-    }
-    ctx.lineWidth = 0.55;
-    ctx.strokeStyle = spectrum;
-    ctx.globalAlpha = 0.33 * (1 - z * z);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-    ctx.lineTo(width, height);
-    ctx.lineTo(0, height);
-    ctx.fillStyle = "rgba(6,12,20,0.14)";
-    ctx.fill();
+function createRenderer(canvas: HTMLCanvasElement) {
+  const gl = canvas.getContext("webgl", { antialias: true, premultipliedAlpha: true });
+  if (!gl) return null;
+  const program = gl.createProgram()!;
+  gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vertexShader));
+  gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, fragmentShader));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+  gl.useProgram(program);
 
-    ctx.fillStyle = spectrum;
-    for (const { x, y, h } of points) {
-      const light = Math.max(0.12, Math.min(1, 0.28 + h / 160));
-      const size = 0.65 + light * 0.95;
-      ctx.globalAlpha = light;
-      ctx.fillRect(x - size / 2, y - size / 2, size, size);
-    }
-    ctx.globalAlpha = 1;
-  }
+  const { data, surface } = geometry();
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  const point = gl.getAttribLocation(program, "a_point");
+  gl.enableVertexAttribArray(point);
+  gl.vertexAttribPointer(point, 3, gl.FLOAT, false, 0, 0);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-  for (const [x, z, rise] of [[194, 0.36, 57], [389, 0.3, 34], [493, 0.53, 78], [325, 0.78, 54]]) {
-    const y = 180 + z * 155 - elevation(x, z);
-    ctx.strokeStyle = "#9eeeff";
-    ctx.lineWidth = 0.8;
-    ctx.setLineDash([2, 3]);
-    ctx.beginPath();
-    ctx.moveTo(x, y - rise);
-    ctx.lineTo(x, y);
-    ctx.stroke();
-    ctx.fillStyle = "#d9fcff";
-    ctx.fillRect(x - 2, y - rise - 2, 4, 4);
-    ctx.shadowColor = "#56ffca";
-    ctx.shadowBlur = 18;
-    ctx.beginPath();
-    ctx.arc(x, y, 3.6, 0, 2 * Math.PI);
-    ctx.fill();
-    ctx.shadowBlur = 0;
+  const view = gl.getUniformLocation(program, "u_view");
+  const scale = gl.getUniformLocation(program, "u_scale");
+  const mode = gl.getUniformLocation(program, "u_mode");
+
+  return {
+    resize() {
+      const pixels = Math.round(canvas.clientWidth * Math.min(2, window.devicePixelRatio || 1));
+      canvas.width = pixels;
+      canvas.height = Math.round(pixels / 2);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform1f(scale, canvas.width / width);
+    },
+    draw({ time, rise, yaw, pitch }: View) {
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform4f(view, time, rise, yaw, pitch);
+      for (let row = 0; row < rows; row++) {
+        gl.uniform1f(mode, 0);
+        gl.drawArrays(gl.LINE_STRIP, row * columns, columns);
+        gl.uniform1f(mode, 1);
+        gl.drawArrays(gl.TRIANGLE_STRIP, surface + row * columns * 2, columns * 2);
+        gl.uniform1f(mode, 2);
+        gl.drawArrays(gl.POINTS, row * columns, columns);
+      }
+    },
+  };
+}
+
+function placeMarkers(groups: (SVGGElement | null)[], view: View) {
+  markers.forEach(([x, z, rise], i) => {
+    const group = groups[i];
+    if (!group) return;
+    const point = surfacePoint(x, z, view);
+    const top = -rise * view.rise;
+    group.setAttribute("transform", `translate(${point.x.toFixed(2)} ${point.y.toFixed(2)})`);
+    group.children[0].setAttribute("y1", top.toFixed(2));
+    group.children[2].setAttribute("y", (top - 2).toFixed(2));
+  });
+}
+
+function drawStatic(group: SVGGElement) {
+  for (const { points, opacity } of terrainPolylines(2)) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    line.setAttribute("points", points);
+    line.setAttribute("stroke-opacity", opacity.toFixed(2));
+    group.append(line);
   }
 }
 
 export function Terrain() {
+  const container = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const fallback = useRef<SVGGElement>(null);
+  const markerGroups = useRef<(SVGGElement | null)[]>([]);
 
   useEffect(() => {
-    if (canvas.current) draw(canvas.current);
+    const element = canvas.current!;
+    const staticGroup = fallback.current!;
+    const groups = markerGroups.current;
+    const renderer = createRenderer(element);
+    container.current?.setAttribute("data-ready", "");
+
+    if (!renderer) {
+      drawStatic(staticGroup);
+      placeMarkers(groups, restingView);
+      return () => staticGroup.replaceChildren();
+    }
+
+    const pointer = { x: 0, y: 0 };
+    const view: View = { ...restingView, rise: 0 };
+    const still = prefersReducedMotion();
+    let start = 0;
+    let frame = 0;
+
+    const render = (current: View) => {
+      renderer.draw(current);
+      placeMarkers(groups, current);
+    };
+
+    const tick = (now: number) => {
+      frame = requestAnimationFrame(tick);
+      start ||= now;
+      const elapsed = (now - start) / 1000;
+      view.time = elapsed;
+      view.rise = 1 - (1 - Math.min(1, elapsed / introSeconds)) ** 3;
+      view.yaw += (pointer.x - view.yaw) * 0.04;
+      view.pitch += (pointer.y - view.pitch) * 0.04;
+      render(view);
+    };
+
+    const resize = new ResizeObserver(() => {
+      renderer.resize();
+      if (still) render(restingView);
+    });
+    resize.observe(element);
+    if (still) return () => resize.disconnect();
+
+    const onPointerMove = (event: PointerEvent) => {
+      pointer.x = (event.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = (event.clientY / window.innerHeight) * 2 - 1;
+    };
+    const visibility = new IntersectionObserver(([entry]) => {
+      cancelAnimationFrame(frame);
+      if (entry.isIntersecting) frame = requestAnimationFrame(tick);
+    });
+    visibility.observe(element);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      visibility.disconnect();
+      window.removeEventListener("pointermove", onPointerMove);
+    };
   }, []);
 
+  const [[x1, y1], [x2, y2]] = [spectrumAxis.from, spectrumAxis.to];
   return (
-    <div className="terrain" aria-hidden="true">
-      <canvas ref={canvas} width={width} height={height} />
+    <div className="terrain" ref={container} aria-hidden="true">
+      <svg viewBox={`0 0 ${width} ${height}`}>
+        <defs>
+          <pattern id="terrain-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+            <rect x="19.5" y="19.5" width="1" height="1" fill="#284454" />
+          </pattern>
+        </defs>
+        <rect width={width} height={height} fill="url(#terrain-dots)" />
+      </svg>
+      <canvas ref={canvas} />
+      <svg viewBox={`0 0 ${width} ${height}`} className="terrain-overlay">
+        <defs>
+          <linearGradient id="terrain-spectrum" gradientUnits="userSpaceOnUse" x1={x1} y1={y1} x2={x2} y2={y2}>
+            {spectrum.map((color, i) => <stop key={color} offset={i / (spectrum.length - 1)} stopColor={color} />)}
+          </linearGradient>
+        </defs>
+        <g ref={fallback} fill="none" stroke="url(#terrain-spectrum)" strokeWidth="0.7" />
+        {markers.map((_, i) => (
+          <g key={i} ref={(group) => { markerGroups.current[i] = group; }} className="marker"
+            style={{ animationDelay: `${i * 0.6}s` }}>
+            <line x1="0" x2="0" y2="0" />
+            <circle r="4" className="ping" />
+            <rect x="-2" width="4" height="4" />
+            <circle r="3.6" className="beacon" />
+          </g>
+        ))}
+      </svg>
     </div>
   );
 }

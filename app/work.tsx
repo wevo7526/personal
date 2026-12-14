@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useRef, useState } from "react";
+import { startTransition, useRef, useState, ViewTransition, type CSSProperties, type PointerEvent } from "react";
 import { projects, type Project } from "./projects";
 
 const icons = {
@@ -40,25 +40,44 @@ function Visit({ project, compact = false }: { project: Project; compact?: boole
   );
 }
 
+function spotlight(event: PointerEvent<HTMLElement>) {
+  const card = event.currentTarget;
+  const bounds = card.getBoundingClientRect();
+  card.style.setProperty("--x", `${event.clientX - bounds.left}px`);
+  card.style.setProperty("--y", `${event.clientY - bounds.top}px`);
+}
+
 export function Work() {
   const [view, setView] = useState<"grid" | "list">("grid");
   const [index, setIndex] = useState(0);
+  const [direction, setDirection] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const selected = projects[index];
 
+  function open(i: number) {
+    setIndex(i);
+    setDirection(0);
+    dialog.current?.showModal();
+    dialog.current?.scrollTo(0, 0);
+  }
+
   function step(offset: number) {
     setIndex((current) => (current + offset + projects.length) % projects.length);
+    setDirection(offset);
     dialog.current?.scrollTo(0, 0);
   }
 
   return (
     <section id="work" aria-labelledby="work-title">
-      <div className="work-bar">
-        <h2 id="work-title">Selected work<sup>{String(projects.length).padStart(2, "0")}</sup></h2>
+      <div className="work-bar" data-reveal>
+        <div>
+          <h2 id="work-title">Selected work<sup>{String(projects.length).padStart(2, "0")}</sup></h2>
+          <p className="work-intro">Six projects across markets, research, and applied AI.</p>
+        </div>
         <div className="views" role="group" aria-label="Project layout">
           {(["grid", "list"] as const).map((mode) => (
             <button key={mode} aria-label={`${mode} view`} aria-pressed={view === mode}
-              onClick={() => setView(mode)}>
+              onClick={() => startTransition(() => setView(mode))}>
               <Icon name={mode} />
             </button>
           ))}
@@ -66,34 +85,34 @@ export function Work() {
       </div>
       <div className={`projects ${view}`}>
         {projects.map((project, i) => (
-          <article key={project.id}>
-            <div className={`thumbnail ${project.id}`}>
-              <Image src={`/${project.id}.webp`} alt={project.alt} width={960} height={540}
-                loading={i < 2 ? "eager" : "lazy"}
-                sizes="(max-width: 700px) 92vw, (max-width: 1200px) 45vw, 540px" />
-            </div>
-            <div className="card-info">
-              <div className="card-heading">
-                <h3>
-                  <button aria-label={`Preview ${project.name}`} aria-haspopup="dialog"
-                    onClick={() => {
-                      setIndex(i);
-                      dialog.current?.showModal();
-                      dialog.current?.scrollTo(0, 0);
-                    }}>
-                    {project.name}
-                  </button>
-                </h3>
-                <Status project={project} />
-                {project.url ? <Visit project={project} compact /> : <Icon name="expand" />}
+          <ViewTransition key={project.id} name={`project-${project.id}`} update="card">
+            <article id={`project-${project.id}`} data-reveal onPointerMove={spotlight}
+              style={{ "--delay": `${(i % 2) * 110}ms` } as CSSProperties}>
+              <ViewTransition name={`thumbnail-${project.id}`} update="thumbnail">
+                <div className={`thumbnail ${project.id}`}>
+                  <Image src={`/${project.id}.webp`} alt={project.alt} width={960} height={540}
+                    loading={i < 2 ? "eager" : "lazy"}
+                    sizes="(max-width: 700px) 92vw, (max-width: 1200px) 45vw, 540px" />
+                </div>
+              </ViewTransition>
+              <div className="card-info">
+                <div className="card-heading">
+                  <h3>
+                    <button aria-label={`Preview ${project.name}`} aria-haspopup="dialog" onClick={() => open(i)}>
+                      {project.name}
+                    </button>
+                  </h3>
+                  <Status project={project} />
+                  {project.url ? <Visit project={project} compact /> : <Icon name="expand" />}
+                </div>
+                <p>{project.summary}</p>
+                <div className="card-meta">
+                  <span>{project.stack.slice(0, 3).join(" · ")}</span>
+                  <span aria-hidden="true">Details <Icon name="forward" /></span>
+                </div>
               </div>
-              <p>{project.summary}</p>
-              <div className="card-meta">
-                <span>{project.stack.slice(0, 3).join(" · ")}</span>
-                <span aria-hidden="true">Details <Icon name="forward" /></span>
-              </div>
-            </div>
-          </article>
+            </article>
+          </ViewTransition>
         ))}
       </div>
       <dialog ref={dialog} aria-labelledby="project-title"
@@ -115,7 +134,7 @@ export function Work() {
             </button>
           </div>
         </div>
-        <div className="preview">
+        <div className="preview" key={selected.id} data-direction={direction}>
           <a className="full-size" href={`/${selected.id}.webp`} target="_blank"
             rel="noopener noreferrer" aria-label={`Open full-size ${selected.name} screenshot in a new tab`}>
             <Image src={`/${selected.id}.webp`} alt={selected.alt} width={1800} height={1013} unoptimized />

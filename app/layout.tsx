@@ -12,10 +12,15 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const title = "William Evans — Full-Stack Software Architect";
+const description =
+  "Product-first builder working across markets, math, geopolitics, and AI. Explore MarketGraph, quantOS, PergeAI, PoliNote, GeoGraph, and AlphaEngine.";
+
 export const metadata: Metadata = {
-  title: "William Evans — Full-Stack Software Architect",
-  description:
-    "Research tools by William Evans for financial markets, economic policy, and applied AI. Explore MarketGraph, quantOS, PergeAI, PoliNote, GeoGraph, and AlphaEngine.",
+  title,
+  description,
+  openGraph: { title, description, type: "website", siteName: "William Evans" },
+  twitter: { card: "summary_large_image", title, description },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
